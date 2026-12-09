@@ -929,10 +929,14 @@ static void mpegts_write_nit(AVFormatContext *s)
 /* This stores a string in buf with the correct encoding and also sets the
  * first byte as the length. !str is accepted for an empty string.
  * If the string is already encoded, invalid UTF-8 or has no multibyte sequence
- * then we keep it as is, otherwise we signal UTF-8 encoding. */
-static int encode_str8(uint8_t *buf, const char *str)
+ * then we keep it as is, otherwise we signal UTF-8 encoding.
+ * The stored length (encoding byte included) is at most max_len (<= 255);
+ * a longer string is truncated (UTF-8 at a character boundary), in which
+ * case 1 is returned, otherwise 0. */
+static int encode_str8(uint8_t *buf, const char *str, size_t max_len)
 {
     size_t str_len;
+    int truncated = 0;
     if (!str)
         str = "";
     str_len = strlen(str);
@@ -944,22 +948,30 @@ static int encode_str8(uint8_t *buf, const char *str)
             GET_UTF8(code, *q++, goto invalid;) /* Is it valid UTF-8? */
             has_multibyte |= (code > 127);      /* Does it have multibyte UTF-8 chars in it? */
         }
-        if (has_multibyte) {                    /* If we have multibyte chars and valid UTF-8, then encode as such! */
-            if (str_len > 254)
-                return AVERROR(EINVAL);
+        if (has_multibyte && max_len) {         /* If we have multibyte chars and valid UTF-8, then encode as such! */
+            if (str_len > max_len - 1) {
+                str_len   = max_len - 1;
+                truncated = 1;
+                /* Do not split a character: back off while the first
+                 * dropped byte is a UTF-8 continuation byte. */
+                while (str_len && ((uint8_t)str[str_len] & 0xC0) == 0x80)
+                    str_len--;
+            }
             buf[0] = str_len + 1;
             buf[1] = 0x15;
             memcpy(&buf[2], str, str_len);
-            return 0;
+            return truncated;
         }
     }
 invalid:
     /* Otherwise let's just encode the string as is! */
-    if (str_len > 255)
-        return AVERROR(EINVAL);
+    if (str_len > max_len) {
+        str_len   = max_len;
+        truncated = 1;
+    }
     buf[0] = str_len;
     memcpy(&buf[1], str, str_len);
-    return 0;
+    return truncated;
 }
 
 static int64_t get_pcr(const MpegTSWrite *ts)
@@ -1013,11 +1025,17 @@ static MpegTSService *mpegts_add_service(AVFormatContext *s, int sid,
     service->pmt.pid       = ts->pmt_start_pid + ts->nb_services;
     service->sid           = sid;
     service->pcr_pid       = 0x1fff;
-    if (encode_str8(service->provider_name, provider_name) < 0 ||
-        encode_str8(service->name, service_name) < 0) {
-        av_log(s, AV_LOG_ERROR, "Too long service or provider name\n");
-        goto fail;
-    }
+    /* Provider and service name share one service descriptor (written in
+     * mpegts_write_sdt()), whose descriptor_length field is a single byte:
+     *   descriptor_length = 1 (service_type)
+     *                     + 1 (provider_name_length) + provider bytes
+     *                     + 1 (service_name_length)  + name bytes  <= 255
+     * so provider bytes + name bytes <= 255 - 3 = 252. The provider may use
+     * all of it; the name gets what the provider leaves. */
+    if (encode_str8(service->provider_name, provider_name, 252))
+        av_log(s, AV_LOG_WARNING, "Too long provider name, truncated\n");
+    if (encode_str8(service->name, service_name, 252 - service->provider_name[0]))
+        av_log(s, AV_LOG_WARNING, "Too long service name, truncated\n");
     if (av_dynarray_add_nofree(&ts->services, &ts->nb_services, service) < 0)
         goto fail;
 
@@ -1287,10 +1305,8 @@ static int mpegts_init(AVFormatContext *s)
     /* assign provider name */
     provider = av_dict_get(s->metadata, "service_provider", NULL, 0);
     provider_name = provider ? provider->value : DEFAULT_PROVIDER_NAME;
-    if (encode_str8(ts->provider_name, provider_name) < 0) {
-        av_log(s, AV_LOG_ERROR, "Too long provider name\n");
-        return AVERROR(EINVAL);
-    }
+    if (encode_str8(ts->provider_name, provider_name, 255))
+        av_log(s, AV_LOG_WARNING, "Too long provider name, truncated\n");
 
     if (ts->mux_rate == 1)
         av_log(s, AV_LOG_VERBOSE, "muxrate VBR, ");
