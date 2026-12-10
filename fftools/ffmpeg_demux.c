@@ -72,6 +72,9 @@ typedef struct DemuxStream {
 
     int                      wrap_correction_done;
     int                      saw_first_ts;
+    // an input seek was performed; check that the first packet read for
+    // this stream is a keyframe
+    int                      check_seek_landing;
     /// dts of the first packet read for this stream (in AV_TIME_BASE units)
     int64_t                  first_dts;
 
@@ -119,6 +122,8 @@ typedef struct Demuxer {
 
     int64_t               recording_time;
     int                   accurate_seek;
+    // a -ss/-sseof seek to a keyframe succeeded
+    int                   seeked_to_keyframe;
 
     /* number of times input stream should be looped */
     int                   loop;
@@ -715,6 +720,44 @@ static int demux_thread_init(DemuxThreadContext *dt)
     return 0;
 }
 
+/* Warn when an input seek starts a stream on a packet that is not flagged
+ * as a keyframe. Decoding cannot start there, so the output starts late or
+ * with a frozen frame. This happens with damaged indexes, e.g. an MP4 stss
+ * that lists non-IDR H.264 I-frames as sync samples: the seek trusts the
+ * index, the parser flags the packet from the bitstream. */
+static void check_seek_landing(Demuxer *d, DemuxStream *ds, const AVPacket *pkt)
+{
+    InputStream *ist = &ds->ist;
+    const AVStream *st = ist->st;
+    int64_t ts = pkt->dts != AV_NOPTS_VALUE ? pkt->dts : pkt->pts;
+    char pts_time[32] = "N/A";
+
+    ds->check_seek_landing = 0;
+
+    if (pkt->flags & AV_PKT_FLAG_KEY)
+        return;
+
+    /* Stay quiet if the seek landed at the start of the stream. When there
+     * is no keyframe before the target, some demuxers go back to the first
+     * packet. Many correct files start mid-GOP (recordings usually do), and
+     * reading them from the start is exactly what happens without -ss.
+     * "At the start" means decoded no later than the first frame is shown,
+     * i.e. dts <= start_time; the first packet always qualifies. */
+    if (ts != AV_NOPTS_VALUE && st->start_time != AV_NOPTS_VALUE &&
+        ts <= st->start_time)
+        return;
+
+    if (pkt->pts != AV_NOPTS_VALUE)
+        snprintf(pts_time, sizeof(pts_time), "%.6f",
+                 pkt->pts * av_q2d(st->time_base));
+
+    av_log(ist, AV_LOG_WARNING,
+           "Input seek landed on a non-keyframe packet "
+           "(input #%d, stream #%d:%d, pts_time %s); "
+           "decoding cannot start there, video will start late\n",
+           d->f.index, d->f.index, ist->index, pts_time);
+}
+
 static int input_thread(void *arg)
 {
     Demuxer   *d = arg;
@@ -789,6 +832,9 @@ static int input_thread(void *arg)
             av_packet_unref(dt.pkt_demux);
             continue;
         }
+
+        if (ds->check_seek_landing)
+            check_seek_landing(d, ds, dt.pkt_demux);
 
         if (dt.pkt_demux->flags & AV_PKT_FLAG_CORRUPT) {
             av_log(d, exit_on_error ? AV_LOG_FATAL : AV_LOG_WARNING,
@@ -1287,6 +1333,10 @@ static int ist_add(const OptionsContext *o, Demuxer *d, AVStream *st, AVDictiona
     st->discard  = AVDISCARD_ALL;
     ds->first_dts   = AV_NOPTS_VALUE;
     ds->next_dts    = AV_NOPTS_VALUE;
+
+    ds->check_seek_landing = d->seeked_to_keyframe &&
+                             par->codec_type == AVMEDIA_TYPE_VIDEO &&
+                             !(st->disposition & AV_DISPOSITION_ATTACHED_PIC);
 
     ds->dec_opts.time_base = st->time_base;
 
@@ -1880,6 +1930,9 @@ int ifile_open(const OptionsContext *o, const char *filename, Scheduler *sch)
         if (ret < 0) {
             av_log(d, AV_LOG_WARNING, "could not seek to position %0.3f\n",
                    (double)timestamp / AV_TIME_BASE);
+        } else {
+            // with seek2any, landing on a non-keyframe is what was asked for
+            d->seeked_to_keyframe = ic->seek2any <= 0;
         }
     }
 
