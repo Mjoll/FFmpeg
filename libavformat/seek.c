@@ -651,6 +651,114 @@ static int seek_frame_generic(AVFormatContext *s, int stream_index,
     return 0;
 }
 
+/* Read packets up to the first one of stream_index. */
+static int read_first_packet(AVFormatContext *s, int stream_index, AVPacket *pkt)
+{
+    int ret;
+
+    while ((ret = av_read_frame(s, pkt)) >= 0) {
+        if (pkt->stream_index == stream_index)
+            return 0;
+        av_packet_unref(pkt);
+    }
+    return ret;
+}
+
+#define SEEK_BACK_MAX_STALLS 32
+
+/* Seek with the format's own read_seek(), but make sure the seek lands on a
+ * frame the decoder can start from.
+ *
+ * read_seek() trusts the file's index, and indexes can be wrong: an MP4 can
+ * list H.264 I-frames as keyframes even though they are not IDR frames. So
+ * look at the first video packet after the seek. If the parser says it is
+ * not a keyframe, seek again to just before it, and repeat until the seek
+ * lands on a real keyframe. If there is none, keep the original seek.
+ *
+ * Only backward seeks on video streams with a parser are checked. */
+static int read_seek_keyframe(AVFormatContext *s, int stream_index,
+                              int64_t timestamp, int flags)
+{
+    const FFInputFormat *const ifmt = ffifmt(s->iformat);
+    AVStream *const st = s->streams[stream_index];
+    int64_t target = timestamp, first = AV_NOPTS_VALUE;
+    int64_t earliest = AV_NOPTS_VALUE, step = 1, key_ts = AV_NOPTS_VALUE;
+    int stalls = 0, found = 0, ret;
+    AVPacket *pkt;
+
+    ff_read_frame_flush(s);
+    ret = ifmt->read_seek(s, stream_index, timestamp, flags);
+    if (ret < 0 || !(flags & AVSEEK_FLAG_BACKWARD) || (flags & AVSEEK_FLAG_ANY) ||
+        st->codecpar->codec_type != AVMEDIA_TYPE_VIDEO ||
+        !ff_stream_has_keyframes(s, st))
+        return ret;
+
+    pkt = av_packet_alloc();
+    if (!pkt)
+        return ret;
+
+    while (read_first_packet(s, stream_index, pkt) >= 0) {
+        int64_t ts = pkt->dts != AV_NOPTS_VALUE ? pkt->dts : pkt->pts;
+        int key = pkt->flags & AV_PKT_FLAG_KEY;
+
+        av_packet_unref(pkt);
+        if (key) {
+            found  = 1;
+            key_ts = ts;
+            break;
+        }
+        if (ts == AV_NOPTS_VALUE)
+            break;
+        if (first == AV_NOPTS_VALUE)
+            first = ts;
+
+        /* Seek again to just before the earliest frame landed on so far.
+         * Usually that lands on an earlier frame. If it does not, e.g.
+         * because the demuxer maps the target back onto the same frame, aim
+         * further back, doubling the distance each time. If that keeps
+         * failing, this is the start of the stream: give up. */
+        if (earliest == AV_NOPTS_VALUE || ts < earliest) {
+            earliest = ts;
+            step     = 1;
+            stalls   = 0;
+        } else if (++stalls > SEEK_BACK_MAX_STALLS) {
+            break;
+        } else {
+            step *= 2;
+        }
+        target = earliest - step;
+
+        ff_read_frame_flush(s);
+        if (ifmt->read_seek(s, stream_index, target, flags) < 0)
+            break;
+    }
+    av_packet_free(&pkt);
+
+    if (first != AV_NOPTS_VALUE) {
+        /* A seek that lands at the start of the stream reads from where
+         * reading without a seek would. Many correct files start mid-GOP
+         * (recordings usually do), so that is no reason for a warning.
+         * Frames decoded before the first frame is shown count as the start. */
+        int at_start = st->start_time != AV_NOPTS_VALUE &&
+                       first <= st->start_time;
+
+        if (found)
+            av_log(s, AV_LOG_WARNING, "Stream %d: seek point %s is not a "
+                   "keyframe, moved back to the keyframe at %s\n", stream_index,
+                   av_ts2timestr(first, &st->time_base),
+                   av_ts2timestr(key_ts, &st->time_base));
+        else
+            av_log(s, at_start ? AV_LOG_VERBOSE : AV_LOG_WARNING,
+                   "Stream %d: seek point %s is not a keyframe and no earlier "
+                   "keyframe was found\n", stream_index,
+                   av_ts2timestr(first, &st->time_base));
+    }
+
+    /* the packets read above are gone, seek again */
+    ff_read_frame_flush(s);
+    return ifmt->read_seek(s, stream_index, found ? target : timestamp, flags);
+}
+
 static int seek_frame_internal(AVFormatContext *s, int stream_index,
                                int64_t timestamp, int flags)
 {
@@ -677,8 +785,7 @@ static int seek_frame_internal(AVFormatContext *s, int stream_index,
 
     /* first, we try the format specific seek */
     if (ffifmt(s->iformat)->read_seek) {
-        ff_read_frame_flush(s);
-        ret = ffifmt(s->iformat)->read_seek(s, stream_index, timestamp, flags);
+        ret = read_seek_keyframe(s, stream_index, timestamp, flags);
     } else
         ret = -1;
     if (ret >= 0)
