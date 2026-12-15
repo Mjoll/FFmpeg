@@ -39,6 +39,13 @@ struct AVDeviceInfoList;
  */
 #define FF_INFMT_FLAG_PREFER_CODEC_FRAMERATE                   (1 << 1)
 
+/**
+ * The demuxer's index can mark frames as keyframes that are not. After a
+ * backward read_seek() on an H.264 stream, check with the parser that the
+ * seek landed on a keyframe, and seek further back if it did not.
+ */
+#define FF_INFMT_FLAG_SEEK_CHECK_KEYFRAME                      (1 << 2)
+
 typedef struct FFInputFormat {
     /**
      * The public AVInputFormat. See avformat.h for it.
