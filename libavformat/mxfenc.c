@@ -2169,15 +2169,53 @@ static void mxf_write_klv_fill(AVFormatContext *s)
     }
 }
 
+/**
+ * Render the primer pack and header metadata sets into a buffer, so that the
+ * partition pack can carry the final HeaderByteCount without seeking back.
+ * Seeking back fails on non-seekable output once the AVIOContext buffer has
+ * been flushed past the partition pack, which can happen anywhere in the file.
+ * The buffer must be written at a KAG aligned position: the fill between
+ * primer and sets is computed relative to offset 0 of the buffer.
+ */
+static int mxf_render_header_metadata(AVFormatContext *s, uint8_t **buf)
+{
+    AVIOContext *output_pb = s->pb;
+    AVIOContext *metadata_pb;
+    int ret = avio_open_dyn_buf(&metadata_pb);
+    if (ret < 0)
+        return ret;
+
+    /* The metadata writers write to s->pb; point it at the buffer meanwhile. */
+    s->pb = metadata_pb;
+    mxf_write_primer_pack(s);
+    mxf_write_klv_fill(s);
+    ret = mxf_write_header_metadata_sets(s);
+    s->pb = output_pb;
+
+    /* A failed allocation in the dynamic buffer only shows up as an error
+     * flag; avio_close_dyn_buf() would return a truncated buffer. */
+    if (ret >= 0) {
+        avio_flush(metadata_pb);
+        ret = metadata_pb->error;
+    }
+    if (ret < 0) {
+        ffio_free_dyn_buf(&metadata_pb);
+        return ret;
+    }
+    return avio_close_dyn_buf(metadata_pb, buf);
+}
+
 static int mxf_write_partition(AVFormatContext *s, int bodysid,
                                 int indexsid,
                                 const uint8_t *key, int write_metadata)
 {
     MXFContext *mxf = s->priv_data;
     AVIOContext *pb = s->pb;
-    int64_t header_byte_count_offset;
     unsigned index_byte_count = 0;
     uint64_t partition_offset = avio_tell(pb);
+    uint8_t *metadata = NULL;
+    int metadata_size = 0;
+    uint64_t header_byte_count = 0;
     int err;
 
     if (!mxf->edit_unit_byte_count && mxf->edit_units_count)
@@ -2198,6 +2236,15 @@ static int mxf_write_partition(AVFormatContext *s, int bodysid,
             return err;
         }
         mxf->body_partition_offset[mxf->body_partitions_count++] = partition_offset;
+    }
+
+    if (write_metadata) {
+        metadata_size = mxf_render_header_metadata(s, &metadata);
+        if (metadata_size < 0)
+            return metadata_size;
+        /* The metadata starts KAG aligned, so the trailing fill the caller
+         * writes next depends only on metadata_size. */
+        header_byte_count = metadata_size + klv_fill_size(metadata_size);
     }
 
     // write klv
@@ -2224,9 +2271,7 @@ static int mxf_write_partition(AVFormatContext *s, int bodysid,
 
     avio_wb64(pb, mxf->footer_partition_offset); // footerPartition
 
-    // set offset
-    header_byte_count_offset = avio_tell(pb);
-    avio_wb64(pb, 0); // headerByteCount, update later
+    avio_wb64(pb, header_byte_count); // headerByteCount
 
     // indexTable
     avio_wb64(pb, index_byte_count); // indexByteCount
@@ -2250,22 +2295,9 @@ static int mxf_write_partition(AVFormatContext *s, int bodysid,
     mxf_write_essence_container_refs(s);
 
     if (write_metadata) {
-        // mark the start of the headermetadata and calculate metadata size
-        int64_t pos, start;
-        unsigned header_byte_count;
-
         mxf_write_klv_fill(s);
-        start = avio_tell(s->pb);
-        mxf_write_primer_pack(s);
-        mxf_write_klv_fill(s);
-        mxf_write_header_metadata_sets(s);
-        pos = avio_tell(s->pb);
-        header_byte_count = pos - start + klv_fill_size(pos);
-
-        // update header_byte_count
-        avio_seek(pb, header_byte_count_offset, SEEK_SET);
-        avio_wb64(pb, header_byte_count);
-        avio_seek(pb, pos, SEEK_SET);
+        avio_write(pb, metadata, metadata_size);
+        av_free(metadata);
     }
 
     if(key)
@@ -3481,6 +3513,11 @@ static int mxf_write_footer(AVFormatContext *s)
 {
     MXFContext *mxf = s->priv_data;
     AVIOContext *pb = s->pb;
+    /* Non-seekable output cannot rewrite the open header partition. Without
+     * header metadata in the footer the finished file would remain an Open
+     * MXF file, which SMPTE ST 377-1 (6.2.4) only permits while the file is
+     * being created. The footer copy carries the final durations. */
+    int footer_metadata = !(pb->seekable & AVIO_SEEKABLE_NORMAL);
     int i, err;
 
     if (!mxf->header_written ||
@@ -3494,10 +3531,10 @@ static int mxf_write_footer(AVFormatContext *s)
     mxf_write_klv_fill(s);
     mxf->footer_partition_offset = avio_tell(pb);
     if (mxf->edit_unit_byte_count && !IS_OPATOM(s)) { // no need to repeat index
-        if ((err = mxf_write_partition(s, 0, 0, footer_partition_key, 0)) < 0)
+        if ((err = mxf_write_partition(s, 0, 0, footer_partition_key, footer_metadata)) < 0)
             return err;
     } else {
-        if ((err = mxf_write_partition(s, 0, 2, footer_partition_key, 0)) < 0)
+        if ((err = mxf_write_partition(s, 0, 2, footer_partition_key, footer_metadata)) < 0)
             return err;
         mxf_write_klv_fill(s);
         err = mxf_write_index_table_segment(s);
