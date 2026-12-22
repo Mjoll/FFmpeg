@@ -1997,7 +1997,25 @@ static int mxf_check_frame_offset(AVFormatContext *s, int offset)
     return AVERROR_PATCHWELCOME;
 }
 
-static int mxf_write_index_table_segment(AVFormatContext *s)
+/**
+ * Finish a dynamic buffer that s->pb was pointed at while rendering.
+ * A failed allocation in the dynamic buffer only shows up as an error flag;
+ * avio_close_dyn_buf() alone would return a truncated buffer.
+ */
+static int mxf_close_dyn_buf(AVIOContext *dyn_pb, int ret, uint8_t **buf)
+{
+    if (ret >= 0) {
+        avio_flush(dyn_pb);
+        ret = dyn_pb->error;
+    }
+    if (ret < 0) {
+        ffio_free_dyn_buf(&dyn_pb);
+        return ret;
+    }
+    return avio_close_dyn_buf(dyn_pb, buf);
+}
+
+static int mxf_write_index_table_segment_unbuffered(AVFormatContext *s)
 {
     MXFContext *mxf = s->priv_data;
     AVIOContext *pb = s->pb;
@@ -2157,6 +2175,41 @@ static int mxf_write_index_table_segment(AVFormatContext *s)
     return 0;
 }
 
+/**
+ * Render an index table segment into a buffer. The segment length is only
+ * known once all entries are written, and seeking back to fill it in fails on
+ * non-seekable output when the segment is larger than the AVIOContext buffer,
+ * as the single segment of a long OPAtom file is.
+ * Rendering also updates MaxGOP and BPictureCount of the video stream.
+ */
+static int mxf_render_index_table_segment(AVFormatContext *s, uint8_t **buf)
+{
+    AVIOContext *output_pb = s->pb;
+    AVIOContext *index_pb;
+    int ret = avio_open_dyn_buf(&index_pb);
+    if (ret < 0)
+        return ret;
+
+    /* The index writer writes to s->pb; point it at the buffer meanwhile. */
+    s->pb = index_pb;
+    ret = mxf_write_index_table_segment_unbuffered(s);
+    s->pb = output_pb;
+
+    return mxf_close_dyn_buf(index_pb, ret, buf);
+}
+
+static int mxf_write_index_table_segment(AVFormatContext *s)
+{
+    uint8_t *index;
+    int size = mxf_render_index_table_segment(s, &index);
+    if (size < 0)
+        return size;
+
+    avio_write(s->pb, index, size);
+    av_free(index);
+    return 0;
+}
+
 static void mxf_write_klv_fill(AVFormatContext *s)
 {
     unsigned pad = klv_fill_size(avio_tell(s->pb));
@@ -2169,15 +2222,43 @@ static void mxf_write_klv_fill(AVFormatContext *s)
     }
 }
 
+/**
+ * Render the primer pack and header metadata sets into a buffer, so that the
+ * partition pack can carry the final HeaderByteCount without seeking back.
+ * Seeking back fails on non-seekable output once the AVIOContext buffer has
+ * been flushed past the partition pack, which can happen anywhere in the file.
+ * The buffer must be written at a KAG aligned position: the fill between
+ * primer and sets is computed relative to offset 0 of the buffer.
+ */
+static int mxf_render_header_metadata(AVFormatContext *s, uint8_t **buf)
+{
+    AVIOContext *output_pb = s->pb;
+    AVIOContext *metadata_pb;
+    int ret = avio_open_dyn_buf(&metadata_pb);
+    if (ret < 0)
+        return ret;
+
+    /* The metadata writers write to s->pb; point it at the buffer meanwhile. */
+    s->pb = metadata_pb;
+    mxf_write_primer_pack(s);
+    mxf_write_klv_fill(s);
+    ret = mxf_write_header_metadata_sets(s);
+    s->pb = output_pb;
+
+    return mxf_close_dyn_buf(metadata_pb, ret, buf);
+}
+
 static int mxf_write_partition(AVFormatContext *s, int bodysid,
                                 int indexsid,
                                 const uint8_t *key, int write_metadata)
 {
     MXFContext *mxf = s->priv_data;
     AVIOContext *pb = s->pb;
-    int64_t header_byte_count_offset;
     unsigned index_byte_count = 0;
     uint64_t partition_offset = avio_tell(pb);
+    uint8_t *metadata = NULL;
+    int metadata_size = 0;
+    uint64_t header_byte_count = 0;
     int err;
 
     if (!mxf->edit_unit_byte_count && mxf->edit_units_count)
@@ -2198,6 +2279,15 @@ static int mxf_write_partition(AVFormatContext *s, int bodysid,
             return err;
         }
         mxf->body_partition_offset[mxf->body_partitions_count++] = partition_offset;
+    }
+
+    if (write_metadata) {
+        metadata_size = mxf_render_header_metadata(s, &metadata);
+        if (metadata_size < 0)
+            return metadata_size;
+        /* The metadata starts KAG aligned, so the trailing fill the caller
+         * writes next depends only on metadata_size. */
+        header_byte_count = metadata_size + klv_fill_size(metadata_size);
     }
 
     // write klv
@@ -2224,9 +2314,7 @@ static int mxf_write_partition(AVFormatContext *s, int bodysid,
 
     avio_wb64(pb, mxf->footer_partition_offset); // footerPartition
 
-    // set offset
-    header_byte_count_offset = avio_tell(pb);
-    avio_wb64(pb, 0); // headerByteCount, update later
+    avio_wb64(pb, header_byte_count); // headerByteCount
 
     // indexTable
     avio_wb64(pb, index_byte_count); // indexByteCount
@@ -2250,22 +2338,9 @@ static int mxf_write_partition(AVFormatContext *s, int bodysid,
     mxf_write_essence_container_refs(s);
 
     if (write_metadata) {
-        // mark the start of the headermetadata and calculate metadata size
-        int64_t pos, start;
-        unsigned header_byte_count;
-
         mxf_write_klv_fill(s);
-        start = avio_tell(s->pb);
-        mxf_write_primer_pack(s);
-        mxf_write_klv_fill(s);
-        mxf_write_header_metadata_sets(s);
-        pos = avio_tell(s->pb);
-        header_byte_count = pos - start + klv_fill_size(pos);
-
-        // update header_byte_count
-        avio_seek(pb, header_byte_count_offset, SEEK_SET);
-        avio_wb64(pb, header_byte_count);
-        avio_seek(pb, pos, SEEK_SET);
+        avio_write(pb, metadata, metadata_size);
+        av_free(metadata);
     }
 
     if(key)
@@ -3481,6 +3556,15 @@ static int mxf_write_footer(AVFormatContext *s)
 {
     MXFContext *mxf = s->priv_data;
     AVIOContext *pb = s->pb;
+    /* Non-seekable output cannot rewrite the open header partition. Without
+     * header metadata in the footer the finished file would remain an Open
+     * MXF file, which SMPTE ST 377-1 (6.2.4) only permits while the file is
+     * being created. The footer copy carries the final durations. */
+    int footer_metadata = !(pb->seekable & AVIO_SEEKABLE_NORMAL);
+    int write_index;
+    unsigned edit_units_count;
+    uint8_t *index = NULL;
+    int index_size = 0;
     int i, err;
 
     if (!mxf->header_written ||
@@ -3491,18 +3575,32 @@ static int mxf_write_footer(AVFormatContext *s)
 
     mxf->duration = mxf->last_indexed_edit_unit + mxf->edit_units_count;
 
+    /* Render the index before the partition is written, although it follows
+     * the header metadata in the file: rendering it updates MaxGOP and
+     * BPictureCount, which the footer metadata has to carry. */
+    write_index = !mxf->edit_unit_byte_count || IS_OPATOM(s); // no need to repeat a CBR index
+    edit_units_count = mxf->edit_units_count;
+    if (write_index) {
+        index_size = mxf_render_index_table_segment(s, &index);
+        if (index_size < 0)
+            return index_size;
+    }
+
     mxf_write_klv_fill(s);
     mxf->footer_partition_offset = avio_tell(pb);
-    if (mxf->edit_unit_byte_count && !IS_OPATOM(s)) { // no need to repeat index
-        if ((err = mxf_write_partition(s, 0, 0, footer_partition_key, 0)) < 0)
-            return err;
-    } else {
-        if ((err = mxf_write_partition(s, 0, 2, footer_partition_key, 0)) < 0)
-            return err;
+    /* The partition pack derives IndexByteCount from the number of edit units
+     * the index covers, which rendering the index has reset. */
+    FFSWAP(unsigned, edit_units_count, mxf->edit_units_count);
+    err = mxf_write_partition(s, 0, write_index ? 2 : 0, footer_partition_key, footer_metadata);
+    mxf->edit_units_count = edit_units_count;
+    if (err < 0) {
+        av_free(index);
+        return err;
+    }
+    if (write_index) {
         mxf_write_klv_fill(s);
-        err = mxf_write_index_table_segment(s);
-        if (err < 0)
-            return err;
+        avio_write(pb, index, index_size);
+        av_free(index);
     }
 
     mxf_write_klv_fill(s);
