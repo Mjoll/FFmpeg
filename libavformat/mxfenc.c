@@ -1997,7 +1997,25 @@ static int mxf_check_frame_offset(AVFormatContext *s, int offset)
     return AVERROR_PATCHWELCOME;
 }
 
-static int mxf_write_index_table_segment(AVFormatContext *s)
+/**
+ * Finish a dynamic buffer that s->pb was pointed at while rendering.
+ * A failed allocation in the dynamic buffer only shows up as an error flag;
+ * avio_close_dyn_buf() alone would return a truncated buffer.
+ */
+static int mxf_close_dyn_buf(AVIOContext *dyn_pb, int ret, uint8_t **buf)
+{
+    if (ret >= 0) {
+        avio_flush(dyn_pb);
+        ret = dyn_pb->error;
+    }
+    if (ret < 0) {
+        ffio_free_dyn_buf(&dyn_pb);
+        return ret;
+    }
+    return avio_close_dyn_buf(dyn_pb, buf);
+}
+
+static int mxf_write_index_table_segment_unbuffered(AVFormatContext *s)
 {
     MXFContext *mxf = s->priv_data;
     AVIOContext *pb = s->pb;
@@ -2157,6 +2175,41 @@ static int mxf_write_index_table_segment(AVFormatContext *s)
     return 0;
 }
 
+/**
+ * Render an index table segment into a buffer. The segment length is only
+ * known once all entries are written, and seeking back to fill it in fails on
+ * non-seekable output when the segment is larger than the AVIOContext buffer,
+ * as the single segment of a long OPAtom file is.
+ * Rendering also updates MaxGOP and BPictureCount of the video stream.
+ */
+static int mxf_render_index_table_segment(AVFormatContext *s, uint8_t **buf)
+{
+    AVIOContext *output_pb = s->pb;
+    AVIOContext *index_pb;
+    int ret = avio_open_dyn_buf(&index_pb);
+    if (ret < 0)
+        return ret;
+
+    /* The index writer writes to s->pb; point it at the buffer meanwhile. */
+    s->pb = index_pb;
+    ret = mxf_write_index_table_segment_unbuffered(s);
+    s->pb = output_pb;
+
+    return mxf_close_dyn_buf(index_pb, ret, buf);
+}
+
+static int mxf_write_index_table_segment(AVFormatContext *s)
+{
+    uint8_t *index;
+    int size = mxf_render_index_table_segment(s, &index);
+    if (size < 0)
+        return size;
+
+    avio_write(s->pb, index, size);
+    av_free(index);
+    return 0;
+}
+
 static void mxf_write_klv_fill(AVFormatContext *s)
 {
     unsigned pad = klv_fill_size(avio_tell(s->pb));
@@ -2192,17 +2245,7 @@ static int mxf_render_header_metadata(AVFormatContext *s, uint8_t **buf)
     ret = mxf_write_header_metadata_sets(s);
     s->pb = output_pb;
 
-    /* A failed allocation in the dynamic buffer only shows up as an error
-     * flag; avio_close_dyn_buf() would return a truncated buffer. */
-    if (ret >= 0) {
-        avio_flush(metadata_pb);
-        ret = metadata_pb->error;
-    }
-    if (ret < 0) {
-        ffio_free_dyn_buf(&metadata_pb);
-        return ret;
-    }
-    return avio_close_dyn_buf(metadata_pb, buf);
+    return mxf_close_dyn_buf(metadata_pb, ret, buf);
 }
 
 static int mxf_write_partition(AVFormatContext *s, int bodysid,
@@ -3518,6 +3561,10 @@ static int mxf_write_footer(AVFormatContext *s)
      * MXF file, which SMPTE ST 377-1 (6.2.4) only permits while the file is
      * being created. The footer copy carries the final durations. */
     int footer_metadata = !(pb->seekable & AVIO_SEEKABLE_NORMAL);
+    int write_index;
+    unsigned edit_units_count;
+    uint8_t *index = NULL;
+    int index_size = 0;
     int i, err;
 
     if (!mxf->header_written ||
@@ -3528,18 +3575,32 @@ static int mxf_write_footer(AVFormatContext *s)
 
     mxf->duration = mxf->last_indexed_edit_unit + mxf->edit_units_count;
 
+    /* Render the index before the partition is written, although it follows
+     * the header metadata in the file: rendering it updates MaxGOP and
+     * BPictureCount, which the footer metadata has to carry. */
+    write_index = !mxf->edit_unit_byte_count || IS_OPATOM(s); // no need to repeat a CBR index
+    edit_units_count = mxf->edit_units_count;
+    if (write_index) {
+        index_size = mxf_render_index_table_segment(s, &index);
+        if (index_size < 0)
+            return index_size;
+    }
+
     mxf_write_klv_fill(s);
     mxf->footer_partition_offset = avio_tell(pb);
-    if (mxf->edit_unit_byte_count && !IS_OPATOM(s)) { // no need to repeat index
-        if ((err = mxf_write_partition(s, 0, 0, footer_partition_key, footer_metadata)) < 0)
-            return err;
-    } else {
-        if ((err = mxf_write_partition(s, 0, 2, footer_partition_key, footer_metadata)) < 0)
-            return err;
+    /* The partition pack derives IndexByteCount from the number of edit units
+     * the index covers, which rendering the index has reset. */
+    FFSWAP(unsigned, edit_units_count, mxf->edit_units_count);
+    err = mxf_write_partition(s, 0, write_index ? 2 : 0, footer_partition_key, footer_metadata);
+    mxf->edit_units_count = edit_units_count;
+    if (err < 0) {
+        av_free(index);
+        return err;
+    }
+    if (write_index) {
         mxf_write_klv_fill(s);
-        err = mxf_write_index_table_segment(s);
-        if (err < 0)
-            return err;
+        avio_write(pb, index, index_size);
+        av_free(index);
     }
 
     mxf_write_klv_fill(s);

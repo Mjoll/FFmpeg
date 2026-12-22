@@ -48,9 +48,9 @@ fate-mxf-reel_name: CMD = md5 -y -i $(TARGET_SAMPLES)/mxf/Sony-00001.mxf  -c cop
 fate-mxf-user-comments: CMD = md5 -y -i $(TARGET_SAMPLES)/mxf/Sony-00001.mxf -c copy -metadata "comment_test=value" -fflags +bitexact -f mxf
 
 # Tests non-seekable output, which carries the header metadata in the footer.
-FATE_MXF-$(call DEMMUX, MXF, MXF, MPEGVIDEO_PARSER MPEG2VIDEO_DECODER) += fate-mxf-pipe
+FATE_MXF-$(call DEMMUX, MXF, MXF, MPEGVIDEO_PARSER MPEG2VIDEO_DECODER MD5_PROTOCOL) += fate-mxf-pipe
 fate-mxf-pipe: CMD = md5pipe -i $(TARGET_SAMPLES)/mxf/Sony-00001.mxf -c copy -fflags +bitexact -f mxf
-FATE_MXF-$(call DEMMUX, MXF, MXF_OPATOM, MPEGVIDEO_PARSER MPEG2VIDEO_DECODER) += fate-mxf-opatom-pipe
+FATE_MXF-$(call DEMMUX, MXF, MXF_OPATOM, MPEGVIDEO_PARSER MPEG2VIDEO_DECODER MD5_PROTOCOL) += fate-mxf-opatom-pipe
 fate-mxf-opatom-pipe: CMD = md5pipe -i $(TARGET_SAMPLES)/mxf/Sony-00001.mxf -an -vcodec copy -fflags +bitexact -f mxf_opatom
 
 FATE_MXF_FFMPEG_FFPROBE-$(call REMUX, MXF_D10 MXF, DVVIDEO_DECODER SCALE_FILTER MPEG2VIDEO_ENCODER EXTRACT_EXTRADATA_BSF MPEGVIDEO_PARSER) += fate-mxf-d10-user-comments
